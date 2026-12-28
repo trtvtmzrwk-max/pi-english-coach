@@ -1,0 +1,3 @@
+# The exact pi release bundled into the package. scripts/build.sh verifies the checksum.
+PI_VERSION=1.12.0
+PI_SHA256=993e539ef8b49a0b90e6ea2bf343521af1f340917e4bbeef66c30b71711a0966

@@ -1,0 +1,175 @@
+#!/bin/sh
+# Starts the English coach on the bundled pi runtime. Needs nothing but a POSIX shell and glibc.
+set -eu
+umask 077
+
+self=$0
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case $link in
+    /*) self=$link ;;
+    *) self=$(dirname "$self")/$link ;;
+  esac
+done
+root=$(CDPATH='' cd "$(dirname "$self")/.." && pwd -P)
+runtime=${COACH_PI:-$root/runtime/pi}
+start=$PWD
+
+COACH_HOME=${COACH_HOME:-$HOME/.pi-english-coach}
+case $COACH_HOME in /*) ;; *) COACH_HOME=$start/$COACH_HOME ;; esac
+config=$COACH_HOME/config.env
+
+usage() {
+  cat <<'TEXT'
+English Coach 英語讀寫教練
+
+  english-coach                 開始上課
+  english-coach -c              繼續上次的對話
+  english-coach setup           設定你的 LLM API
+  english-coach check           測試 API 能不能用
+  english-coach ask "..."       問一句就結束，例如：ask "改這句：He go home."
+  english-coach @essay.txt      帶一個文字檔開始
+  english-coach --version       看版本
+
+紀錄和設定存在 ~/.pi-english-coach（可用 COACH_HOME 改位置）。
+也可以用環境變數設定：COACH_BASE_URL、COACH_MODEL、COACH_API_KEY、COACH_API。
+TEXT
+}
+
+die() { printf '%s\n' "$*" >&2; exit 1; }
+
+saved() { [ -f "$config" ] && sed -n "s/^$1=//p" "$config" | tail -n 1 || :; }
+
+ask() { # ask <prompt> <default>; the answer is left in $answer
+  if [ -n "$2" ]; then printf '%s [%s]: ' "$1" "$2"; else printf '%s: ' "$1"; fi
+  IFS= read -r answer || die "
+設定已取消。"
+  [ -n "$answer" ] || answer=$2
+}
+
+setup() {
+  [ -t 0 ] || die "setup 需要在終端機裡執行。也可以改用環境變數 COACH_BASE_URL、COACH_MODEL、COACH_API_KEY。"
+  mkdir -p "$COACH_HOME"
+  printf '\n設定你的私有 LLM API。直接按 Enter 會使用 [ ] 裡的值。\n\n'
+  printf '接口格式：1) OpenAI 相容（vLLM、SGLang、Ollama、DeepSeek 等，最常用）\n          2) Anthropic Messages\n          3) OpenAI Responses\n'
+  case $(saved COACH_API) in anthropic-messages) current=2 ;; openai-responses) current=3 ;; *) current=1 ;; esac
+  while :; do
+    ask '選 1、2 或 3' "$current"
+    case $answer in
+      1) api=openai-completions; hint='例如 http://10.0.0.5:8000/v1' ;;
+      2) api=anthropic-messages; hint='例如 https://llm.example.com，不含 /v1/messages' ;;
+      3) api=openai-responses; hint='例如 https://llm.example.com/v1' ;;
+      *) continue ;;
+    esac
+    break
+  done
+  while :; do
+    ask "API 網址（${hint}）" "$(saved COACH_BASE_URL)"
+    case $answer in http://?*|https://?*) base_url=$answer; break ;; *) echo '網址要用 http:// 或 https:// 開頭。' ;; esac
+  done
+  while :; do
+    ask '模型名稱' "$(saved COACH_MODEL)"
+    [ -n "$answer" ] && model=$answer && break
+  done
+  old_key=$(saved COACH_API_KEY)
+  tty_state=$(stty -g)
+  trap 'stty "$tty_state"; exit 130' INT TERM HUP
+  # Echo goes off before the prompt, so a fast paste is never shown.
+  stty -echo
+  if [ -n "$old_key" ]; then printf 'API 金鑰（輸入時不顯示；Enter 保留原本的）: '; else printf 'API 金鑰（輸入時不顯示；不需要就按 Enter）: '; fi
+  IFS= read -r key || key=
+  stty "$tty_state"
+  trap - INT TERM HUP
+  echo
+  [ -n "$key" ] || key=$old_key
+
+  tmp=$config.$$
+  {
+    echo "COACH_API=$api"
+    echo "COACH_BASE_URL=$base_url"
+    echo "COACH_MODEL=$model"
+    printf 'COACH_API_KEY=%s\n' "$key"
+    # Keep optional settings that were added by hand.
+    [ -f "$config" ] && grep -E '^COACH_(CONTEXT_WINDOW|MAX_TOKENS|IMAGES)=' "$config" || :
+  } > "$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" "$config"
+  printf '\n已存到 %s（只有你能讀）。\n' "$config"
+}
+
+action=start
+case ${1-} in
+  setup) setup; printf '現在測試連線...\n'; action=check; shift ;;
+  check) action=check; shift ;;
+  ask) action=ask; shift ;;
+  -h|--help|help) usage; exit 0 ;;
+  -v|--version) printf 'english-coach %s\n' "$(cat "$root/VERSION")"; exit 0 ;;
+  -c|--continue) action="continue"; shift ;;
+  @*|'') ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+[ -x "$runtime" ] || die "找不到執行檔 ${runtime}。請下載 Releases 裡的完整套件，不要只下載原始碼。"
+
+if [ -z "${COACH_BASE_URL:-$(saved COACH_BASE_URL)}" ] || [ -z "${COACH_MODEL:-$(saved COACH_MODEL)}" ]; then
+  [ "$action" != ask ] && [ -t 0 ] || die '還沒有設定 API。請先執行：english-coach setup'
+  setup
+fi
+model=${COACH_MODEL:-$(saved COACH_MODEL)}
+
+# Turn @file into an absolute path, because the coach runs from its own folder. Join the other
+# words, because pi would send each one as its own message when the learner forgets the quotes.
+n=$#
+words=
+while [ "$n" -gt 0 ]; do
+  case $1 in
+    @/*) set -- "$@" "$1" ;;
+    @?*) set -- "$@" "@$start/${1#@}" ;;
+    *) words="$words${words:+ }$1" ;;
+  esac
+  shift
+  n=$((n - 1))
+done
+[ -z "$words" ] || set -- "$@" "$words"
+[ "$action" != ask ] || [ $# -gt 0 ] || die '用法：english-coach ask "你的問題"'
+
+agent_dir=$COACH_HOME/pi
+mkdir -p "$agent_dir"
+[ -f "$agent_dir/settings.json" ] || cat > "$agent_dir/settings.json" <<'JSON'
+{
+  "quietStartup": true,
+  "hideThinkingBlock": true,
+  "defaultProjectTrust": "never",
+  "enableAnalytics": false,
+  "cacheWarming": "off"
+}
+JSON
+
+# Keep only what a terminal program and a private endpoint need. Public API keys in the
+# environment would otherwise make pi offer their providers.
+keep=' HOME USER LOGNAME PATH TERM TERMINFO COLORTERM COLORFGBG TERM_PROGRAM TERM_PROGRAM_VERSION TMUX LANG LANGUAGE LC_ALL LC_CTYPE LC_MESSAGES TZ TMPDIR SSH_TTY SSH_CONNECTION DISPLAY WAYLAND_DISPLAY XDG_RUNTIME_DIR NO_COLOR HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy SSL_CERT_FILE SSL_CERT_DIR NODE_EXTRA_CA_CERTS COACH_HOME COACH_BASE_URL COACH_MODEL COACH_API COACH_API_KEY COACH_CONTEXT_WINDOW COACH_MAX_TOKENS COACH_IMAGES '
+for name in $(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_]*\)=.*/\1/p'); do
+  case $keep in *" $name "*) ;; *) unset "$name" 2>/dev/null || : ;; esac
+done
+export COACH_HOME PI_OFFLINE=1 PI_SKIP_VERSION_CHECK=1 PI_CODING_AGENT_DIR="$agent_dir"
+
+# "--" must come last so that learner text starting with "-" is never read as an option.
+set -- -- "$@"
+set -- --offline --no-approve --no-tools --no-mcp --no-context-files --no-skills \
+  --no-prompt-templates --no-themes --no-extensions --extension "$root/coach/index.ts" \
+  --system-prompt "$root/coach/SYSTEM.md" --model "private/$model" "$@"
+
+cd "$COACH_HOME"
+case $action in
+  start) exec "$runtime" "$@" ;;
+  continue) exec "$runtime" --continue "$@" ;;
+  ask) exec "$runtime" --print --no-session "$@" ;;
+  check)
+    export COACH_CHECK=1
+    if reply=$("$runtime" --print --no-session "$@" 'Reply with exactly: OK' < /dev/null); then
+      printf '連線成功。模型回覆：%s\n開始上課請輸入：english-coach\n' "$reply"
+    else
+      die '連線失敗，原因在上面。請確認網址、模型名稱和金鑰，再執行 english-coach setup。'
+    fi
+    ;;
+esac
